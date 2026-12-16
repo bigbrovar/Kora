@@ -58,6 +58,10 @@ It is named after the kora, the 21-string West African harp-lute.
 | --- | --- |
 | ![Album grid](docs/screenshots/albums.png) | ![Player menu](docs/screenshots/players.png) |
 
+The Now Playing panel, opened by clicking the artwork in the player bar:
+
+![The Now Playing panel](docs/screenshots/now-playing.png)
+
 The mini player, the whole window shrunk down to the player bar:
 
 ![Kora as a mini player](docs/screenshots/mini-player.png)
