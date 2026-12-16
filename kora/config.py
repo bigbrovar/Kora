@@ -16,6 +16,8 @@ DEFAULTS = {
     "album_view": "grid",    # "grid" or "list" for album pages
     "width": 1180,
     "height": 760,
+    "mini": False,           # closed as a mini player
+    "mini_width": 640,
 }
 
 

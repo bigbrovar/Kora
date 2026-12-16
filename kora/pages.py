@@ -2,7 +2,7 @@
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
-from .util import fmt_time, run_async
+from .util import fmt_time, run_async, weak
 
 ICONS = {
     "artist": "avatar-default-symbolic",
@@ -41,6 +41,8 @@ class Cover(Gtk.Overlay):
     def __init__(self, size, css="cover"):
         super().__init__()
         self._want = None
+        self._pending = None      # (url, callback) still waiting in the cache
+        self._icon = None
         self.icon = Gtk.Image(pixel_size=max(16, size // 3))
         self.icon.add_css_class("dim-label")
         self.icon.set_size_request(size, size)
@@ -54,15 +56,40 @@ class Cover(Gtk.Overlay):
         self.set_valign(Gtk.Align.CENTER)
 
     def show_art(self, cache, url, icon="audio-x-generic-symbolic"):
+        if self._pending is not None:
+            # Rebound before the old picture arrived (fast scrolling): tell
+            # the cache, so it does not download covers nobody will see.
+            cache.cancel(*self._pending)
+            self._pending = None
         self._want = url
-        self.icon.set_from_icon_name(icon)
+        if icon != self._icon:
+            self._icon = icon
+            self.icon.set_from_icon_name(icon)
         tex = cache.get(url) if url else None
         self.pic.set_paintable(tex)
         if url and tex is None:
+            ref = self.weak_ref()     # see util.weak() for why not weakref
+
             def arrived(texture, wanted=url):
-                if self._want == wanted and texture is not None:
-                    self.pic.set_paintable(texture)
+                cover = ref()
+                if cover is None:
+                    return
+                if cover._pending is not None and cover._pending[1] is arrived:
+                    cover._pending = None
+                if cover._want == wanted and texture is not None:
+                    cover.pic.set_paintable(texture)
+            self._pending = (url, arrived)
             cache.load(url, arrived)
+
+
+class _Cell:
+    """What a recycled row currently shows. The row's buttons read it instead
+    of holding on to the row itself, which would keep the row (and its
+    artwork) alive for good."""
+    __slots__ = ("item",)
+
+    def __init__(self):
+        self.item = None
 
 
 def _label(css=(), **props):
@@ -79,7 +106,10 @@ def _flat_button(icon, tooltip):
 
 
 class BrowsePage(Adw.NavigationPage):
-    """Lazy list or grid of Items fed by loader(start, count) -> (items, total)."""
+    """Lazy list or grid of Items fed by loader(start, count) -> (items, total).
+
+    Signal handlers here go through weak() or avoid self altogether, so that
+    a page is freed as soon as it leaves the navigation stack."""
 
     CHUNK = 200
 
@@ -113,7 +143,7 @@ class BrowsePage(Adw.NavigationPage):
         self.header.pack_start(win.make_sidebar_toggle())
         if self.switchable:
             # The choice is made in the main menu (View); pick it up when shown.
-            self.connect("showing", lambda _p: self.apply_layout(win.cfg.get("album_view")))
+            self.connect("showing", weak(self._showing))
         if actions_item is not None:
             add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add all to queue")
             add.connect("clicked", lambda _b: win.play_item(actions_item, "add"))
@@ -128,14 +158,21 @@ class BrowsePage(Adw.NavigationPage):
         if autoload:
             self.reload()
 
+    def _showing(self, _page):
+        self.apply_layout(self.win.cfg.get("album_view"))
+
+    def close(self):
+        """The page left the navigation stack: stop loading further chunks."""
+        self._gen += 1
+
     # ------------------------------------------------------------ grid / list
 
     def _build_view(self):
         """(Re)create the grid or list widget on top of the same item store."""
         grid = self.layout == "grid"
         factory = Gtk.SignalListItemFactory()
-        factory.connect("setup", self._setup_cell if grid else self._setup_row)
-        factory.connect("bind", self._bind_cell if grid else self._bind_row)
+        factory.connect("setup", weak(self._setup_cell if grid else self._setup_row))
+        factory.connect("bind", weak(self._bind_cell if grid else self._bind_row))
         model = Gtk.NoSelection(model=self.store)
         if grid:
             self.view = Gtk.GridView(model=model, factory=factory, min_columns=2, max_columns=14)
@@ -144,7 +181,7 @@ class BrowsePage(Adw.NavigationPage):
             self.view = Gtk.ListView(model=model, factory=factory)
             self.view.add_css_class("browse-list")
         self.view.set_single_click_activate(True)
-        self.view.connect("activate", self._activated)
+        self.view.connect("activate", weak(self._activated))
         self.scroller.set_child(self.view)
 
     def apply_layout(self, layout):
@@ -163,11 +200,11 @@ class BrowsePage(Adw.NavigationPage):
         self._load(0)
 
     def _load(self, start):
-        gen = self._gen
-        loader = self.loader
-        run_async(lambda: loader(start, self.CHUNK),
-                  lambda res: self._loaded(gen, res),
-                  lambda exc: self._failed(gen, exc))
+        gen, loader, count = self._gen, self.loader, self.CHUNK
+        loaded, failed = weak(self._loaded), weak(self._failed)
+        run_async(lambda: loader(start, count),
+                  lambda res: loaded(gen, res),
+                  lambda exc: failed(gen, exc))
 
     def _loaded(self, gen, result):
         if gen != self._gen:
@@ -211,15 +248,18 @@ class BrowsePage(Adw.NavigationPage):
         play = _flat_button("media-playback-start-symbolic", "Play now")
         chevron = Gtk.Image(icon_name="go-next-symbolic")
         chevron.add_css_class("dim-label")
-        add.connect("clicked", lambda _b: self.win.play_item(li.get_item().item, "add"))
-        play.connect("clicked", lambda _b: self.win.play_item(li.get_item().item, "load"))
+        win, cell = self.win, _Cell()
+        add.connect("clicked", lambda _b: cell.item and win.play_item(cell.item, "add"))
+        play.connect("clicked", lambda _b: cell.item and win.play_item(cell.item, "load"))
         for widget in (cover, text, duration, add, play, chevron):
             box.append(widget)
+        box.cell = cell
         box.parts = (cover, title, sub, duration, add, play, chevron)
         li.set_child(box)
 
     def _bind_row(self, _factory, li):
         item = li.get_item().item
+        li.get_child().cell.item = item
         cover, title, sub, duration, add, play, chevron = li.get_child().parts
         title.set_label(item.title)
         year = item.extra.get("year") if item.kind == "album" else None
@@ -244,18 +284,21 @@ class BrowsePage(Adw.NavigationPage):
                           margin_end=8, margin_bottom=8)
         play.add_css_class("osd")
         play.add_css_class("circular")
-        play.connect("clicked", lambda _b: self.win.play_item(li.get_item().item, "load"))
+        win, cell = self.win, _Cell()
+        play.connect("clicked", lambda _b: cell.item and win.play_item(cell.item, "load"))
         cover.add_overlay(play)
         title = _label(("heading",), max_width_chars=18, margin_top=4)
         sub = _label(("kora-dim", "kora-small"), max_width_chars=18)
         box.append(cover)
         box.append(title)
         box.append(sub)
+        box.cell = cell
         box.parts = (cover, title, sub)
         li.set_child(box)
 
     def _bind_cell(self, _factory, li):
         item = li.get_item().item
+        li.get_child().cell.item = item
         cover, title, sub = li.get_child().parts
         title.set_label(item.title)
         year = item.extra.get("year")
@@ -264,32 +307,60 @@ class BrowsePage(Adw.NavigationPage):
 
 
 class SearchPage(BrowsePage):
-    def __init__(self, win):
+    """A page with its search box in the header bar and the results below.
+
+    One class for every search in the app: the library search and the search
+    entries that apps and radio services offer. searcher(term, start, count)
+    returns (items, total) like any other loader."""
+
+    def __init__(self, win, title, searcher, placeholder, delay=300):
         self.term = ""
-        super().__init__(win, "Search", self._search, autoload=False)
-        self.entry = Gtk.SearchEntry(placeholder_text="Artists, albums and songs", hexpand=True)
-        self.entry.set_search_delay(300)
-        self.entry.connect("search-changed", self._changed)
+        self.searcher = searcher
+        self.prompt = placeholder
+        super().__init__(win, title, self._search, autoload=False)
+        self.entry = Gtk.SearchEntry(placeholder_text=placeholder, hexpand=True)
+        self.entry.set_search_delay(delay)
+        self.entry.connect("search-changed", weak(self._changed))
+        self.entry.connect("activate", weak(self._changed))       # Enter: do not wait
+        self.entry.connect("stop-search", weak(self._stopped))    # Escape
         clamp = Adw.Clamp(maximum_size=520, child=self.entry, hexpand=True)
         self.header.set_title_widget(clamp)
         self.empty.set_icon_name("system-search-symbolic")
-        self.empty.set_title("Search your library")
+        self.empty.set_title(placeholder)
         self.stack.set_visible_child_name("empty")
-        self.connect("shown", lambda _p: self.entry.grab_focus())
+        self.connect("shown", weak(self._shown))
 
-    def _search(self, start, _count):
-        if start or not self.term:
+    def focus(self):
+        self.entry.grab_focus()
+
+    def _shown(self, _page):
+        # Coming back from a result keeps the results; only an empty box
+        # asks to be typed into.
+        if not self.term:
+            self.entry.grab_focus()
+
+    def _stopped(self, entry):
+        if entry.get_text():
+            entry.set_text("")
+        elif self.win.nav.get_previous_page(self) is not None:
+            self.win.nav.pop()
+
+    def _search(self, start, count):
+        term = self.term
+        if not term:
             return [], 0
-        items = self.win.client.search(self.term)
-        return items, len(items)
+        return self.searcher(term, start, count)
 
     def _changed(self, entry):
-        self.term = entry.get_text().strip()
+        term = entry.get_text().strip()
+        if term == self.term and (not term or self.stack.get_visible_child_name() != "empty"):
+            return                    # Enter right after the delayed search ran
+        self.term = term
         self.empty.set_description("")
-        if not self.term:
+        if not term:
             self._gen += 1
             self.store.remove_all()
-            self.empty.set_title("Search your library")
+            self.empty.set_title(self.prompt)
             self.stack.set_visible_child_name("empty")
             return
         self.empty.set_title("No results")
@@ -342,7 +413,7 @@ class CollectionPage(Adw.NavigationPage):
 
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.listbox.add_css_class("boxed-list")
-        self.listbox.connect("row-activated", self._row_activated)
+        self.listbox.connect("row-activated", weak(self._row_activated))
         self.spinner = Gtk.Spinner(spinning=True, halign=Gtk.Align.CENTER, margin_top=24)
         self.spinner.set_size_request(32, 32)
 
@@ -361,7 +432,7 @@ class CollectionPage(Adw.NavigationPage):
         toolbar.add_top_bar(header)
         toolbar.set_content(scroller)
         self.set_child(toolbar)
-        run_async(loader, self._loaded, self._failed)
+        run_async(loader, weak(self._loaded), weak(self._failed))
 
     def _loaded(self, tracks):
         self.tracks = tracks
@@ -392,7 +463,7 @@ class CollectionPage(Adw.NavigationPage):
                 dur.add_css_class("numeric")
                 row.add_suffix(dur)
             add = _flat_button("list-add-symbolic", "Add to queue")
-            add.connect("clicked", lambda _b, t=track: self.win.play_item(t, "add"))
+            add.connect("clicked", lambda _b, t=track, win=self.win: win.play_item(t, "add"))
             row.add_suffix(add)
             self.listbox.append(row)
 

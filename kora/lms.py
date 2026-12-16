@@ -5,8 +5,10 @@ its own. Every call blocks; the UI runs them on worker threads.
 """
 
 import base64
+import http.client
 import json
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +37,40 @@ def _int(value, default=0):
         return int(float(value))
     except (TypeError, ValueError):
         return default
+
+
+FORMATS = {"flc": "FLAC", "mp3": "MP3", "ogg": "Ogg Vorbis", "ops": "Opus", "aac": "AAC",
+           "mp4": "AAC", "alc": "Apple Lossless", "alcx": "Apple Lossless", "wav": "WAV",
+           "aif": "AIFF", "wma": "WMA", "wvp": "WavPack", "ape": "Monkey's Audio",
+           "mpc": "Musepack", "dsf": "DSD", "dff": "DSD", "pcm": "PCM"}
+
+DETAIL_TAGS = "gGyesorTI"     # asked for on top of the usual tags to fill track_details()
+
+
+def track_details(t):
+    """The "about this song" fields of a track record from status or songinfo.
+    Every one of them may be empty: it depends on the tags in the file and,
+    for streams, on what the service reports."""
+    genres = []
+    for name in str(t.get("genres") or t.get("genre") or "").split(","):
+        name = name.strip()
+        if name and name not in genres and name.lower() != "no genre":
+            genres.append(name)
+    year = _int(t.get("year"))
+    kind = str(t.get("type") or "").strip()
+    rate, bits = _int(t.get("samplerate")), _int(t.get("samplesize"))
+    quality = [FORMATS.get(kind.lower(), kind)]
+    if rate:
+        quality.append(f"{rate / 1000:g} kHz" + (f" / {bits} bit" if bits else ""))
+    quality.append(str(t.get("bitrate") or "").strip())
+    return {
+        "genres": genres,
+        "year": year if year > 0 else "",
+        "album_id": str(t.get("album_id") or ""),
+        "artist_id": str(t.get("artist_id") or "").split(",")[0].strip(),
+        "coverid": str(t.get("coverid") or ""),
+        "quality": " · ".join(q for q in quality if q and q != "0"),
+    }
 
 
 def discover(timeout=2.0):
@@ -85,6 +121,7 @@ class LMSClient:
         self.password = password or ""
         self.timeout = timeout
         self.base = f"http://{self.host}:{self.port}"
+        self._local = threading.local()    # one kept-alive connection per thread
 
     # ---------------------------------------------------------------- plumbing
 
@@ -93,6 +130,44 @@ class LMSClient:
             return {}
         token = base64.b64encode(f"{self.user}:{self.password}".encode()).decode()
         return {"Authorization": "Basic " + token}
+
+    def _post(self, payload, headers):
+        """POST to /jsonrpc.js on this thread's connection, which is kept open
+        between calls: the player is polled about once a second, and a new TCP
+        connection for every poll is wasted work on both machines."""
+        for attempt in (0, 1):
+            conn = getattr(self._local, "conn", None)
+            reused = conn is not None
+            if conn is None:
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+                self._local.conn = conn
+            try:
+                conn.request("POST", "/jsonrpc.js", body=payload, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+            except (http.client.HTTPException, OSError) as exc:
+                self._local.conn = None
+                conn.close()
+                # The server closes idle connections. Finding that out on the
+                # next call is normal: reconnect once. Anything else is real.
+                dropped = isinstance(exc, (http.client.RemoteDisconnected,
+                                           http.client.CannotSendRequest,
+                                           BrokenPipeError, ConnectionResetError,
+                                           ConnectionAbortedError))
+                if reused and dropped and not attempt:
+                    continue
+                raise
+            if resp.will_close:
+                self._local.conn = None
+                conn.close()
+            return resp.status, data
+
+    def close(self):
+        """Close the calling thread's connection, if it has one open."""
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        if conn is not None:
+            conn.close()
 
     def request(self, player, *command):
         """Send one slim.request and return its result dict."""
@@ -103,17 +178,18 @@ class LMSClient:
         }).encode()
         headers = {"Content-Type": "application/json"}
         headers.update(self._auth())
-        req = urllib.request.Request(self.base + "/jsonrpc.js", data=payload, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8", "replace"))
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise LMSError("The server rejected the username or password") from exc
-            raise LMSError(f"Server error {exc.code}") from exc
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            reason = getattr(exc, "reason", exc)
+            status, data = self._post(payload, headers)
+            if status == 401:
+                raise LMSError("The server rejected the username or password")
+            if status >= 400:
+                raise LMSError(f"Server error {status}")
+            body = json.loads(data.decode("utf-8", "replace"))
+        except (http.client.HTTPException, OSError, ValueError) as exc:
+            reason = getattr(exc, "reason", None) or exc
             raise LMSError(f"Cannot reach {self.host}:{self.port} ({reason})") from exc
+        if not isinstance(body, dict):
+            raise LMSError(f"Unexpected answer from {self.host}:{self.port}")
         if body.get("error"):
             raise LMSError(str(body["error"]))
         return body.get("result") or {}
@@ -259,6 +335,16 @@ class LMSClient:
         tracks, _ = self.tracks(0, limit, search=term)
         out += tracks
         return out
+
+    def song_info(self, track_id):
+        """track_details() of one library track."""
+        r = self.request("", "songinfo", 0, 100, f"track_id:{track_id}",
+                         "tags:alc" + DETAIL_TAGS)
+        info = {}
+        for entry in r.get("songinfo_loop") or []:
+            if isinstance(entry, dict):
+                info.update(entry)
+        return track_details(info)
 
     # ------------------------------------------- radio, apps, favorites (XMLBrowser)
 

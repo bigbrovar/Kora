@@ -26,6 +26,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.6.0" date="2026-12-16">
+      <description>
+        <p>Search inside apps and radio now uses the same search box in the header bar as the
+        library search. New mini player: shrink the window down to the player bar. New Now
+        Playing panel with song details and Wikipedia links, opened by clicking the artwork.
+        Pages are freed when you leave them, and the app does less work while idle.</p>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-11-18">
       <description><p>Fixes small text losing the top of its letters on some displays.</p></description>
     </release>
