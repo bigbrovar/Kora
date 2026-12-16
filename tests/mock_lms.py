@@ -40,7 +40,9 @@ for a in artists:
             tracks.append({"id": len(tracks) + 1, "title": " ".join(rng.sample(WORDS, rng.randint(1, 3))),
                            "artist": a["artist"], "artist_id": a["id"], "album": album["album"],
                            "album_id": album["id"], "tracknum": n + 1, "year": album["year"],
-                           "genre_id": album["genre_id"], "duration": float(rng.randint(140, 420))})
+                           "genre_id": album["genre_id"], "duration": float(rng.randint(140, 420)),
+                           "genre": GENRES[album["genre_id"] - 1], "type": "flc",
+                           "bitrate": "923kbps VBR", "samplerate": 44100, "samplesize": 16})
         album["artwork_track_id"] = next(t["id"] for t in tracks if t["album_id"] == album["id"])
 for t in tracks:
     t["coverid"] = str(next(a["artwork_track_id"] for a in albums if a["id"] == t["album_id"]))
@@ -159,6 +161,10 @@ def handle(pid, cmd):
         if p.get("sort") == "title":
             res = sorted(res, key=lambda t: t["title"])
         return {"count": len(res), "titles_loop": page(res, args)}
+    if name == "songinfo":
+        track = next((t for t in tracks if str(t["id"]) == p.get("track_id")), None)
+        loop = [{k: v} for k, v in (track or {}).items()]
+        return {"count": len(loop), "songinfo_loop": loop}
     if name == "genres":
         return {"count": len(genres), "genres_loop": page(genres, args)}
     if name == "years":

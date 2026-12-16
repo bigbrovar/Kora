@@ -23,9 +23,16 @@ It is named after the kora, the 21-string West African harp-lute.
 - **Browse your library**: albums (with artwork), artists, new music, random
   albums, genres, years and playlists. Album pages can be shown as a grid or a
   compact list (main menu, View).
-- **Search** artists, albums and songs as you type.
-- **Radio, Apps and Favorites**: browse any LMS plugin menu, including the
-  ones that ask for a search term.
+- **Search** artists, albums and songs as you type. Apps and radio services
+  that offer a search work the same way: the search box sits in the header
+  bar and the results fill in below it.
+- **Radio, Apps and Favorites**: browse any LMS plugin menu.
+- **Now Playing**: click the artwork in the player bar and a panel slides up
+  with the large cover, artist, album, genre, year and audio format, a short
+  introduction to the artist, and links to the Wikipedia pages.
+- **Mini player**: drag the window short, or press the button at the end of
+  the player bar, and Kora shrinks to just the player bar. Make it taller
+  again to get the full window back.
 - **Control any player**: play, pause, skip, seek, volume, shuffle, repeat and
   power for every player the server knows about.
 - **Multi-room**: switch between players and sync or unsync them from the
@@ -50,6 +57,14 @@ It is named after the kora, the 21-string West African harp-lute.
 | Album grid | Player menu with sync |
 | --- | --- |
 | ![Album grid](docs/screenshots/albums.png) | ![Player menu](docs/screenshots/players.png) |
+
+The Now Playing panel, opened by clicking the artwork in the player bar:
+
+![The Now Playing panel](docs/screenshots/now-playing.png)
+
+The mini player, the whole window shrunk down to the player bar:
+
+![Kora as a mini player](docs/screenshots/mini-player.png)
 
 ## Install
 
@@ -121,7 +136,9 @@ sudo apt install squeezelite     # Ubuntu / Debian
 
 | Keys | Action |
 | --- | --- |
-| Ctrl+F | Search |
+| Ctrl+F | Search (the page's own search box if it has one) |
+| Ctrl+I | Now Playing panel (Esc closes it) |
+| Ctrl+M | Mini player on / off |
 | Ctrl+Space | Play / pause |
 | Ctrl+Right, Ctrl+Left | Next / previous track |
 | Ctrl+1, Ctrl+2 | Albums as list / as grid |
@@ -142,7 +159,12 @@ Your keyboard's media keys work too.
 - Don't Stop The Music is a server plugin, so it works with LMS players and
   Squeezelite, not with the built-in output. It has to be enabled in the
   server settings.
-- Player state is refreshed once a second.
+- Player state is refreshed once a second while music plays, every two
+  seconds when nothing is playing and every three while the window is
+  minimised or covered.
+- The Now Playing panel asks Wikipedia (the English one) about the artist,
+  album and genre of the current song, and only while the panel is open.
+  Nothing else in Kora talks to anything but your server.
 - Settings are stored in `~/.config/kora/config.json`. If your server needs a
   password, it is saved there in plain text, readable only by your user.
 - To send the built-in output to a specific audio device, set
@@ -203,6 +225,8 @@ python3 tests/test_client.py         # client and player backend tests
 | `kora/players.py` | LMS player control, built-in GStreamer output, Squeezelite launcher |
 | `kora/window.py` | Main window, player bar, queue, player menu, preferences |
 | `kora/pages.py` | Grid and list browse pages, album and playlist page, search |
+| `kora/nowplaying.py` | Now Playing panel |
+| `kora/wiki.py` | Wikipedia lookups for the panel (standard library only) |
 | `kora/mpris.py` | MPRIS2 D-Bus service |
 | `kora/util.py` | Thread helper and artwork cache |
 | `data/` | Icon, launcher entry, AppStream metadata |

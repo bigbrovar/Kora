@@ -17,6 +17,8 @@ os.environ.setdefault("KORA_AUDIO_SINK", "fakesink sync=true")
 
 import mock_lms  # noqa: E402
 from kora.lms import LMSClient, LMSError, discover  # noqa: E402
+from kora import wiki  # noqa: E402
+from kora.lms import track_details  # noqa: E402
 from kora.players import LMSPlayer, LocalPlayer  # noqa: E402
 
 PORT = 9731
@@ -88,6 +90,55 @@ class ClientTests(unittest.TestCase):
     def test_artwork_fetch(self):
         album = self.c.albums(0, 1)[0][0]
         self.assertTrue(self.c.fetch(album.art).startswith(b"\x89PNG"))
+
+    def test_connection_is_reused(self):
+        self.c.server_status()
+        first = self.c._local.conn
+        self.assertIsNotNone(first)              # kept open between calls
+        self.c.server_status()
+        self.assertIs(self.c._local.conn, first)
+        first.sock.shutdown(2)                   # the server dropping an idle connection
+        self.assertEqual(len(self.c.server_status()["players"]), 3)
+
+    def test_song_details(self):
+        track = self.c.tracks(0, 1)[0][0]
+        info = self.c.song_info(track.id)
+        self.assertEqual(len(info["genres"]), 1)
+        self.assertIn(info["genres"][0], mock_lms.GENRES)
+        self.assertTrue(info["year"] and info["album_id"] and info["artist_id"])
+        self.assertEqual(info["quality"], "FLAC · 44.1 kHz / 16 bit · 923kbps VBR")
+        empty = track_details({})
+        self.assertEqual((empty["genres"], empty["year"], empty["quality"]), ([], "", ""))
+        self.assertEqual(track_details({"genres": "Jazz, Soul,Jazz", "year": "0"})["genres"],
+                         ["Jazz", "Soul"])
+        p = LMSPlayer(self.c, self.c.server_status()["players"][2])
+        self.assertIsNone(p.status()["details"])               # empty queue
+        p.play_item(track, "load")
+        self.assertEqual(p.status()["details"]["genres"], info["genres"])
+        p.queue_clear()
+
+    def test_wikipedia_choice(self):
+        def answer(*pages, redirects=()):
+            return {"query": {"pages": list(pages),
+                              "redirects": [{"from": a, "to": b} for a, b in redirects]}}
+        band = {"title": "Genesis (band)", "fullurl": "https://en.wikipedia.org/wiki/Genesis_(band)",
+                "extract": "Genesis are an English rock band formed in 1967."}
+        book = {"title": "Book of Genesis", "extract": "The Book of Genesis is the first book."}
+        titles = ("Genesis", "Genesis (band)", "Genesis (musician)")
+        got = wiki.pick("artist", titles, "", answer(book, band, redirects=[("Genesis", "Book of Genesis")]))
+        self.assertEqual(got["url"], band["fullurl"])           # not the first hit, the right one
+        self.assertIsNone(wiki.pick("artist", titles, "", answer(book, {"title": "Genesis (band)",
+                                                                        "missing": True})))
+        dab = dict(band, pageprops={"disambiguation": ""})
+        self.assertIsNone(wiki.pick("artist", titles, "", answer(dab)))
+        album = {"title": "Thriller (album)", "extract": "Thriller is an album by Michael Jackson."}
+        self.assertTrue(wiki.pick("album", ("Thriller (album)",), "Michael Jackson", answer(album)))
+        self.assertIsNone(wiki.pick("album", ("Thriller (album)",), "Someone Else", answer(album)))
+        self.assertIsNone(wiki.pick("artist", titles, "", {}))
+        self.assertIsNone(wiki.lookup("artist", "Various Artists"))   # no request for these
+        self.assertEqual(wiki.lead_artist("Burna Boy feat. Tems"), "Burna Boy")
+        self.assertEqual(wiki.lead_artist("Sade"), "Sade")
+        self.assertIn("search=Fela%20Kuti", wiki.search_url("Fela Kuti"))
 
     def test_lms_player(self):
         info = self.c.server_status()["players"][0]

@@ -19,7 +19,7 @@ import socket
 import subprocess
 import threading
 
-from .lms import Item, LMSError, _int
+from .lms import DETAIL_TAGS, Item, LMSError, _int, track_details
 
 LOCAL_ID = "local"
 VERBS = {"load": "play", "add": "add", "insert": "insert"}
@@ -31,7 +31,9 @@ def empty_status():
     return {"mode": "stop", "time": 0.0, "duration": 0.0, "volume": 0,
             "shuffle": 0, "repeat": 0, "index": 0, "count": 0, "stamp": None,
             "title": "", "artist": "", "album": "", "art": "", "track_id": "",
-            "power": True, "connected": True, "sync": []}
+            "power": True, "connected": True, "sync": [],
+            # "About this song", see lms.track_details(). None: not looked up.
+            "details": None}
 
 
 class LMSPlayer:
@@ -51,7 +53,7 @@ class LMSPlayer:
     # ------------------------------------------------------------------ state
 
     def status(self):
-        r = self._do("status", "-", 1, "tags:adlcKNx")
+        r = self._do("status", "-", 1, "tags:adlcKNx" + DETAIL_TAGS)
         loop = r.get("playlist_loop") or []
         cur = loop[0] if loop else {}
         remote = r.get("remoteMeta") or {}
@@ -77,6 +79,7 @@ class LMSPlayer:
             "power": bool(_int(r.get("power"), 1)),
             "connected": bool(_int(r.get("player_connected"), 1)),
             "sync": [x for x in group if x != self.id],
+            "details": track_details(dict(remote, **cur)) if loop else None,
         })
         return st
 
@@ -245,10 +248,10 @@ class LocalPlayer:
                 raise LMSError(f"Bad KORA_AUDIO_SINK: {exc}") from exc
         self.bin.set_property("volume", self._volume / 100.0)
         self.bin.connect("source-setup", self._source_setup)
-        bus = self.bin.get_bus()
-        bus.add_signal_watch()
-        bus.connect("message::eos", self._on_eos)
-        bus.connect("message::error", self._on_error)
+        self._bus = self.bin.get_bus()
+        self._bus.add_signal_watch()
+        self._bus_handlers = [self._bus.connect("message::eos", self._on_eos),
+                              self._bus.connect("message::error", self._on_error)]
 
     # --------------------------------------------------------------- internals
 
@@ -478,7 +481,15 @@ class LocalPlayer:
         raise LMSError("Don't Stop The Music runs on the server, so it needs an LMS player.")
 
     def shutdown(self):
+        """Stop and let go of the pipeline. Without removing the bus watch the
+        whole playbin stays alive after every reconnect."""
         self.bin.set_state(self.Gst.State.NULL)
+        if self._bus is not None:
+            for handler in self._bus_handlers:
+                self._bus.disconnect(handler)
+            self._bus.remove_signal_watch()
+            self._bus = None
+            self._bus_handlers = []
 
 
 class Squeezelite:

@@ -10,6 +10,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 from . import APP_ID, APP_NAME, __version__
 from .lms import LMSClient, LMSError, discover
 from .mpris import Mpris
+from .nowplaying import NowPlaying
 from .pages import BrowsePage, CollectionPage, Cover, ItemObject, SearchPage, _flat_button, _label
 from .players import LMSPlayer, LocalPlayer, Squeezelite, empty_status
 from .util import ArtCache, fmt_time, run_async
@@ -35,7 +36,13 @@ CSS = """
 .browse-list { background: none; }
 .browse-list > row { border-radius: 8px; margin: 0 6px; }
 button.on { color: @accent_color; }
+button.cover-button { padding: 0; border-radius: 6px; }
 """
+
+# Mini mode: at or below this window height only the player bar is shown.
+MINI_HEIGHT = 200
+MINI_WIDTH = 640          # width the mini player button shrinks a wide window to
+FULL_MIN = (400, 440)     # smallest sensible size of the full window
 
 SECTIONS = [
     ("albums", "Albums", "media-optical-symbolic"),
@@ -77,6 +84,13 @@ class KoraWindow(Adw.ApplicationWindow):
         self._setting = False
         self._want_player_name = ""
         self._search_page = None
+        self._ticks = 0
+        self._play_icon = None
+        self._repeat_shown = None
+        self._shuffle_shown = None
+        self._start_mini = False
+        self._mini_bps = []       # the breakpoints that make up mini mode
+        self._full_size = None    # size to go back to when leaving mini mode
         self.dstm_opts = []      # providers offered for the selected player
         self.dstm_on = False
         self.dstm_name = ""
@@ -84,26 +98,37 @@ class KoraWindow(Adw.ApplicationWindow):
         self.skip = set(getattr(app, "skip", ()))     # optional parts to leave out
         self.probe = bool(getattr(app, "probe", False))
         self.set_default_size(self.cfg.get("width"), self.cfg.get("height"))
-        self.set_size_request(400, 440)
+        self.set_size_request(*FULL_MIN)
         if "css" not in self.skip:
             self._optional("custom styling", self._load_css)
 
         self.root = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        # Not homogeneous: the connect page must not dictate how small the
+        # main view (and with it the mini player) can get.
+        self.root.set_hhomogeneous(False)
+        self.root.set_vhomogeneous(False)
         self.root.add_named(self._build_connect_page(), "connect")
         self.root.add_named(self._build_main(), "main")
+        self.root.connect("notify::visible-child", lambda *_a: self._sync_min_size())
         self.toasts = Adw.ToastOverlay(child=self.root)
         self.set_content(self.toasts)
 
         if "breakpoints" not in self.skip:
             self._optional("adaptive layout", self._add_breakpoints)
 
+        if not self._mini_bps:        # started without the adaptive layout
+            self.mini_btn.set_visible(False)
         self._install_actions()
         self.mpris = None
         if "mpris" not in self.skip:
             self._optional("media key support", self._start_mpris)
         self.connect("close-request", self._on_close)
-        GLib.timeout_add(1000, self._tick)
-        GLib.timeout_add_seconds(8, self._tick_players)
+        self._timers = [GLib.timeout_add(1000, self._tick),
+                        GLib.timeout_add_seconds(8, self._tick_players)]
+        if self._mini_bps and self.cfg.get("mini"):
+            # Closed as a mini player: come back as one.
+            self._full_size = (self.cfg.get("width"), self.cfg.get("height"))
+            self._start_mini = True       # applied once the main view is up
 
         if self.cfg.get("host"):
             self.connect_to(self.cfg.get("host"), self.cfg.get("port"),
@@ -145,20 +170,116 @@ class KoraWindow(Adw.ApplicationWindow):
         self.mpris = Mpris(self)
 
     def _add_breakpoints(self):
-        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 820sp"))
-        narrow.add_setter(self.split, "collapsed", True)
-        narrow.add_setter(self.queue_split, "collapsed", True)
-        for widget in (self.shuffle_btn, self.repeat_btn, self.pos_label, self.dur_label):
-            narrow.add_setter(widget, "visible", False)
-        self.add_breakpoint(narrow)
-        tiny = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 560sp"))
-        tiny.add_setter(self.split, "collapsed", True)
-        tiny.add_setter(self.queue_split, "collapsed", True)
-        for widget in (self.shuffle_btn, self.repeat_btn, self.pos_label, self.dur_label,
-                       self.prev_btn, self.volume, self.seek):
-            tiny.add_setter(widget, "visible", False)
-        tiny.add_setter(self.now_box, "hexpand", True)
-        self.add_breakpoint(tiny)
+        """Adaptive layout. The last breakpoint that matches wins, so the
+        mini ones (window squeezed down to the player bar) come last."""
+        narrow = (self.shuffle_btn, self.repeat_btn, self.pos_label, self.dur_label)
+        tiny = narrow + (self.prev_btn, self.volume, self.seek)
+
+        def add(condition, hidden=(), stacked=False, grow_title=False, mini=False):
+            bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(condition))
+            if stacked:
+                bp.add_setter(self.split, "collapsed", True)
+                bp.add_setter(self.queue_split, "collapsed", True)
+                bp.add_setter(self.now_panel.columns, "orientation", Gtk.Orientation.VERTICAL)
+            for widget in hidden:
+                bp.add_setter(widget, "visible", False)
+            if grow_title:
+                bp.add_setter(self.now_box, "hexpand", True)
+            if mini:
+                bp.add_setter(self.content, "visible", False)
+                bp.add_setter(self.queue_btn, "visible", False)
+                bp.add_setter(self.bar_handle, "vexpand", True)
+                bp.add_setter(self.win_controls, "visible", True)
+                bp.add_setter(self.mini_btn, "icon-name", "view-fullscreen-symbolic")
+                bp.add_setter(self.mini_btn, "tooltip-text", "Back to the full window (Ctrl+M)")
+                self._mini_bps.append(bp)
+            self.add_breakpoint(bp)
+
+        add("max-width: 820sp", narrow + (self.mini_btn,), stacked=True)
+        add("max-width: 560sp", tiny + (self.mini_btn,), stacked=True, grow_title=True)
+        low = f"max-height: {MINI_HEIGHT}sp"
+        add(low, mini=True)
+        add(f"{low} and max-width: 820sp", narrow, stacked=True, mini=True)
+        add(f"{low} and max-width: 560sp", tiny + (self.player_btn,), stacked=True,
+            grow_title=True, mini=True)
+
+    # ============================================================== mini mode
+
+    def is_mini(self):
+        return bool(self._mini_bps) and self.get_current_breakpoint() in self._mini_bps
+
+    def toggle_mini(self):
+        """Shrink the window to just the player bar, or bring it back. The
+        same thing happens when the window is dragged short or tall."""
+        if not self._mini_bps:
+            self.toast("Mini mode needs the adaptive layout")
+            return
+        if self.is_mini():
+            width, height = self._full_size or (self.cfg.get("width"), self.cfg.get("height"))
+            self._full_size = None
+            self.set_default_size(max(width, FULL_MIN[0]), max(height, FULL_MIN[1]))
+            return
+        if self.is_fullscreen():
+            self.unfullscreen()
+        if self.is_maximized():
+            self.unmaximize()
+        width, height = self.get_default_size()
+        if width <= 0 or height <= 0:
+            width, height = self.get_width(), self.get_height()
+        self._full_size = (width, height)
+        self.show_now_playing(False)
+        # Asking for less than the minimum gives the minimum: the bar itself.
+        self.set_default_size(min(width, MINI_WIDTH), 1)
+
+    def _sync_min_size(self):
+        """The window may only get as short as the player bar while the main
+        view is showing; the connect page needs room."""
+        if self.root.get_visible_child_name() != "main" or not self._mini_bps:
+            self.set_size_request(*FULL_MIN)
+            return
+        low, _nat, _a, _b = self.bar_handle.measure(Gtk.Orientation.VERTICAL, -1)
+        self.set_size_request(FULL_MIN[0], max(low, 56))
+        if self._start_mini:
+            self._start_mini = False
+            self.set_default_size(max(self.cfg.get("mini_width"), FULL_MIN[0]), 1)
+
+    # =========================================================== now playing
+
+    def show_now_playing(self, show=True):
+        if show == self.now_revealer.get_reveal_child():
+            return
+        if show:
+            if self.player is None:
+                return
+            if self.is_mini():
+                self.toggle_mini()
+            self.now_panel.update(self.player, self.st)
+            self.now_revealer.set_visible(True)
+            self.now_revealer.set_reveal_child(True)
+            self.now_panel.close_btn.grab_focus()
+        else:
+            self.now_revealer.set_reveal_child(False)
+
+    def close_now_playing(self):
+        """Escape: True when there was a panel to close."""
+        was_open = self.now_revealer.get_reveal_child()
+        self.show_now_playing(False)
+        return was_open
+
+    def toggle_now_playing(self):
+        self.show_now_playing(not self.now_revealer.get_reveal_child())
+
+    def _now_playing_moved(self, revealer, _pspec):
+        # Fully slid away: stop it swallowing clicks meant for what is below.
+        if not revealer.get_child_revealed() and not revealer.get_reveal_child():
+            revealer.set_visible(False)
+
+    def show_in_library(self, item):
+        self.show_now_playing(False)
+        self.open_item(item)
+
+    def open_uri(self, uri):
+        Gtk.UriLauncher(uri=uri).launch(self, None, None)
 
     # ===================================================================== UI
 
@@ -174,7 +295,9 @@ class KoraWindow(Adw.ApplicationWindow):
         add("disconnect", self.disconnect_server)
         add("random-tracks", lambda: self._random_mix("tracks"))
         add("random-albums", lambda: self._random_mix("albums"))
-        add("search", lambda: self._select_section("search"), ("<Control>f",))
+        add("search", self._focus_search, ("<Control>f",))
+        add("mini-mode", self.toggle_mini, ("<Control>m",))
+        add("now-playing", self.toggle_now_playing, ("<Control>i",))
         add("play-pause", lambda: self.command(lambda p: p.toggle()), ("<Control>space",))
         add("next", lambda: self.command(lambda p: p.next()), ("<Control>Right",))
         add("previous", lambda: self.command(lambda p: p.prev()), ("<Control>Left",))
@@ -286,6 +409,7 @@ class KoraWindow(Adw.ApplicationWindow):
 
     def _build_main(self):
         self.nav = Adw.NavigationView()
+        self.nav.connect("popped", lambda _nav, page: hasattr(page, "close") and page.close())
         self.split = Adw.OverlaySplitView(sidebar=self._build_sidebar(), content=self.nav)
         self.split.set_min_sidebar_width(190)
         self.split.set_max_sidebar_width(230)
@@ -294,9 +418,20 @@ class KoraWindow(Adw.ApplicationWindow):
             sidebar_position=Gtk.PackType.END, show_sidebar=False)
         self.queue_split.set_min_sidebar_width(290)
         self.queue_split.set_max_sidebar_width(360)
-        main = Adw.ToolbarView()
-        main.set_content(self.queue_split)
-        main.add_bottom_bar(self._build_player_bar())
+        # The Now Playing panel slides up over the browser, not over the bar.
+        self.now_panel = NowPlaying(self)
+        self.now_revealer = Gtk.Revealer(
+            child=self.now_panel, visible=False, reveal_child=False,
+            transition_type=Gtk.RevealerTransitionType.SLIDE_UP, transition_duration=220)
+        self.now_revealer.connect("notify::child-revealed", self._now_playing_moved)
+        self.content = Gtk.Overlay(child=self.queue_split, vexpand=True)
+        self.content.add_overlay(self.now_revealer)
+        # The bar doubles as the title bar of the mini player: it can be
+        # dragged, and in mini mode it is all there is.
+        self.bar_handle = Gtk.WindowHandle(child=self._build_player_bar())
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        main.append(self.content)
+        main.append(self.bar_handle)
         return main
 
     def make_sidebar_toggle(self):
@@ -313,6 +448,8 @@ class KoraWindow(Adw.ApplicationWindow):
         view.append("List", "win.album-view::list")
         view_section = Gio.Menu()
         view_section.append_submenu("View", view)
+        view_section.append("Mini Player", "win.mini-mode")
+        view_section.append("Now Playing", "win.now-playing")
         menu.append_section(None, view_section)
         mix = Gio.Menu()
         mix.append("Play Random Songs", "win.random-tracks")
@@ -492,6 +629,11 @@ class KoraWindow(Adw.ApplicationWindow):
 
     def _build_player_bar(self):
         self.bar_cover = Cover(52, "cover-small")
+        cover_btn = Gtk.Button(child=self.bar_cover, valign=Gtk.Align.CENTER,
+                               tooltip_text="Now playing: about this song (Ctrl+I)")
+        cover_btn.add_css_class("flat")
+        cover_btn.add_css_class("cover-button")
+        cover_btn.connect("clicked", lambda _b: self.toggle_now_playing())
         self.now_title = _label(("now-title",), label="Nothing playing")
         self.now_artist = _label(("kora-dim", "kora-small"))
         now = self.now_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
@@ -557,11 +699,17 @@ class KoraWindow(Adw.ApplicationWindow):
             "show-sidebar", self.queue_btn, "active",
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
 
+        self.mini_btn = _flat_button("go-bottom-symbolic", "Mini player (Ctrl+M)")
+        self.mini_btn.connect("clicked", lambda _b: self.toggle_mini())
+        # Close/minimise for mini mode, where no header bar is on screen.
+        self.win_controls = Gtk.WindowControls(side=Gtk.PackType.END, visible=False,
+                                               valign=Gtk.Align.CENTER)
+
         bar = Gtk.Box(spacing=6)
         bar.add_css_class("playerbar")
-        for widget in (self.bar_cover, now, prev, self.play_btn, nxt, self.pos_label, self.seek,
+        for widget in (cover_btn, now, prev, self.play_btn, nxt, self.pos_label, self.seek,
                        self.dur_label, self.shuffle_btn, self.repeat_btn, self.volume,
-                       self.player_btn, self.queue_btn):
+                       self.player_btn, self.queue_btn, self.mini_btn, self.win_controls):
             bar.append(widget)
         now.set_margin_start(6)
         now.set_margin_end(6)
@@ -630,8 +778,9 @@ class KoraWindow(Adw.ApplicationWindow):
         self.player = None
         self.cfg.set("host", "")
         self.host_row.set_text("")
-        self.nav.replace([])
+        self.show_now_playing(False)
         self._search_page = None
+        self._set_pages([])
         self.root.set_visible_child_name("connect")
         self._discover()
 
@@ -832,6 +981,9 @@ class KoraWindow(Adw.ApplicationWindow):
 
     def _update_repeat_button(self):
         mode = self._repeat_mode()
+        if (mode, self.dstm_name) == self._repeat_shown:
+            return                     # called on every poll: usually no change
+        self._repeat_shown = (mode, self.dstm_name)
         self._mark(self.repeat_btn, mode != "off")
         self.repeat_btn.set_icon_name({
             "song": "media-playlist-repeat-song-symbolic",
@@ -878,7 +1030,14 @@ class KoraWindow(Adw.ApplicationWindow):
     # ================================================================ polling
 
     def _tick(self):
-        self._poll()
+        """Once a second while music plays and the window can be seen. Less
+        often when nothing moves: every 2 s when idle, every 3 s when the
+        window is minimised, covered or on another workspace."""
+        self._ticks += 1
+        hidden = self.is_suspended() if hasattr(self, "is_suspended") else False
+        every = 3 if hidden else (1 if self.st["mode"] == "play" else 2)
+        if self._ticks % every == 0:
+            self._poll()
         return True
 
     def poll_soon(self):
@@ -917,8 +1076,13 @@ class KoraWindow(Adw.ApplicationWindow):
         if art != self._bar_art:
             self._bar_art = art
             self.bar_cover.show_art(self.art, art)
-        self.play_btn.set_icon_name("media-playback-pause-symbolic" if st["mode"] == "play"
-                                    else "media-playback-start-symbolic")
+        icon = ("media-playback-pause-symbolic" if st["mode"] == "play"
+                else "media-playback-start-symbolic")
+        if icon != self._play_icon:
+            self._play_icon = icon
+            self.play_btn.set_icon_name(icon)
+        if self.now_revealer.get_reveal_child():
+            self.now_panel.update(player, st)
 
         duration = st["duration"]
         if now > self._seek_hold:
@@ -933,9 +1097,12 @@ class KoraWindow(Adw.ApplicationWindow):
             self.volume.set_value(st["volume"])
             self._setting = False
 
-        self._mark(self.shuffle_btn, st["shuffle"] > 0)
+        if st["shuffle"] != self._shuffle_shown:
+            self._shuffle_shown = st["shuffle"]
+            self._mark(self.shuffle_btn, st["shuffle"] > 0)
+            self.shuffle_btn.set_tooltip_text(
+                "Shuffle is on" if st["shuffle"] else "Shuffle is off")
         self._update_repeat_button()
-        self.shuffle_btn.set_tooltip_text("Shuffle is on" if st["shuffle"] else "Shuffle is off")
 
         sig = (player.id, st["stamp"], st["count"])
         if sig != self._queue_sig:
@@ -1013,9 +1180,11 @@ class KoraWindow(Adw.ApplicationWindow):
             page = BrowsePage(self, "Apps", c.apps)
         else:
             if self._search_page is None:
-                self._search_page = SearchPage(self)
+                self._search_page = SearchPage(self, "Search", self._search_library,
+                                               "Search artists, albums and songs")
             page = self._search_page
-        self.nav.replace([page])
+        self._set_pages([page])
+        self.show_now_playing(False)
         if self.split.get_collapsed():
             self.split.set_show_sidebar(False)
 
@@ -1057,27 +1226,50 @@ class KoraWindow(Adw.ApplicationWindow):
             return
         self.nav.push(page)
 
-    def _plugin_search(self, item):
-        entry = Gtk.Entry(activates_default=True, placeholder_text="Search term")
-        dialog = Adw.AlertDialog(heading=item.title)
-        dialog.set_extra_child(entry)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("go", "Search")
-        dialog.set_default_response("go")
-        dialog.set_close_response("cancel")
-        dialog.set_response_appearance("go", Adw.ResponseAppearance.SUGGESTED)
+    def _set_pages(self, pages):
+        """Replace the navigation stack and tell the pages that left it."""
+        stack = self.nav.get_navigation_stack()
+        old = [stack.get_item(i) for i in range(stack.get_n_items())]
+        self.nav.replace(pages)
+        for page in old:
+            # The library search page is kept and shown again later.
+            if page not in pages and page is not self._search_page and hasattr(page, "close"):
+                page.close()
 
-        def answered(_dialog, response):
-            term = entry.get_text().strip()
-            if response != "go" or not term or self.client is None:
-                return
-            c, cmd, player = self.client, item.extra["cmd"], self._browse_player()
-            self.nav.push(BrowsePage(
-                self, f"{item.title}: {term}",
-                lambda s, n: c.plugin_items(cmd, s, n, item_id=item.id or None,
-                                            search=term, player=player)))
-        dialog.connect("response", answered)
-        dialog.present(self)
+    # ----------------------------------------------------------------- search
+    # Every search works the same way: a page with the search box in its
+    # header bar and results that fill in below as you type.
+
+    def _search_library(self, term, start, _count):
+        client = self.client
+        if start or client is None:
+            return [], 0
+        items = client.search(term)
+        return items, len(items)
+
+    def _plugin_search(self, item):
+        """A search entry inside Radio, Apps or Favorites."""
+        c, cmd, player = self.client, item.extra["cmd"], self._browse_player()
+        item_id = item.id or None
+        # Slower than the library search: these queries go out to a service.
+        self.nav.push(SearchPage(
+            self, item.title,
+            lambda term, s, n: c.plugin_items(cmd, s, n, item_id=item_id, search=term,
+                                              player=player),
+            item.title, delay=600))
+
+    def _focus_search(self):
+        """Ctrl+F: the search box of this page if it has one, else the library search."""
+        if self.client is None:
+            return
+        if self.is_mini():
+            self.toggle_mini()
+        self.show_now_playing(False)
+        page = self.nav.get_visible_page()
+        if isinstance(page, SearchPage):
+            page.focus()
+        else:
+            self._select_section("search")
 
     # ============================================================ preferences
 
@@ -1093,7 +1285,13 @@ class KoraWindow(Adw.ApplicationWindow):
                 subtitle=(f"Lyrion Music Server {info.get('version', '')} · "
                           f"{info.get('albums', 0)} albums · {info.get('songs', 0)} songs"))
             leave = Gtk.Button(label="Disconnect", valign=Gtk.Align.CENTER)
-            leave.connect("clicked", lambda _b: (dialog.close(), self.disconnect_server()))
+            opened = dialog.weak_ref()    # the button must not keep its own dialog alive
+
+            def leave_clicked(_button):
+                if opened() is not None:
+                    opened().close()
+                self.disconnect_server()
+            leave.connect("clicked", leave_clicked)
             row.add_suffix(leave)
         else:
             row = Adw.ActionRow(title="Not connected")
@@ -1131,8 +1329,18 @@ class KoraWindow(Adw.ApplicationWindow):
     # =================================================================== exit
 
     def _on_close(self, _window):
+        for source in self._timers:
+            GLib.source_remove(source)
+        self._timers = []
         width, height = self.get_default_size()
-        if width > 0 and height > 0 and not self.is_maximized():
+        mini = self.is_mini()
+        if mini:
+            # Remember the mini player, and the full size to grow back to.
+            if width > 0:
+                self.cfg.set("mini_width", width, save=False)
+            width, height = self._full_size or (0, 0)
+        self.cfg.set("mini", mini, save=False)
+        if width > 0 and height > MINI_HEIGHT and not self.is_maximized():
             self.cfg.set("width", width, save=False)
             self.cfg.set("height", height, save=False)
         self.cfg.save()
